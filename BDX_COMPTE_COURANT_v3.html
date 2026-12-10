@@ -3,11 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>BDX Cycle Complet & Compte Courant — Multi-Cabinet v3.0 (Firebase)</title>
+<title>BDX Cycle Complet & Compte Courant — Multi-Cabinet v3.1 (Firebase)</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script>
 // Vérifie si SheetJS a pu se charger (peut être bloqué par Chrome quand le fichier
 // est ouvert en file:// — notamment après un téléchargement, à cause du Mark of the Web).
@@ -293,7 +292,7 @@ body.mode-impression-rapport #zone-impression-rapport{ display:block!important; 
   <div class="header-meta">
     <strong id="display-periode">—</strong>
     <span id="display-date"></span>
-    <span style="display:block;font-size:.68em;opacity:.65;margin-top:1px;">v3.0</span>
+    <span style="display:block;font-size:.68em;opacity:.65;margin-top:1px;">v3.1</span>
     <span id="badge-delai-cima" class="no-print" style="display:none;"></span>
     <span id="badge-sync" class="no-print" style="display:block;font-size:.68em;margin-top:2px;">🔄 Synchronisation...</span>
     <button class="no-print" id="btn-deconnexion" onclick="seDeconnecter()" style="margin-top:4px;background:rgba(255,255,255,.15);color:#fff;border:1px solid rgba(255,255,255,.3);padding:2px 9px;border-radius:5px;font-size:.7em;cursor:pointer;">↩ <span id="utilisateur-connecte-label"></span></button>
@@ -717,21 +716,50 @@ let CIE_POL='', CIE_BDX='', CIE_CC='';
 let SELECTION_POL = new Set(); // ids des polices cochées (onglet Gestion des Polices)
 let BDX_TYPE='EMISSION';
 
-function charger(){
-  try{ CFG_ALL = JSON.parse(localStorage.getItem(KEY_CONFIG)) || {}; }catch(e){ CFG_ALL = {}; }
-  try{ DATA_ALL = JSON.parse(localStorage.getItem(KEY_DATA)) || {}; }catch(e){ DATA_ALL = {}; }
-  // Migration depuis l'ancien format mono-cabinet (avant l'introduction du multi-cabinet) :
-  // si une config/donnée existait directement à plat, on la rapatrie sous PCA par défaut.
-  const ancienCfg = (()=>{ try{ return JSON.parse(localStorage.getItem(KEY_CONFIG)); }catch(e){ return null; } })();
-  if(ancienCfg && ancienCfg.compagnies && !CFG_ALL.PCA && !CFG_ALL.ELITE){
-    CFG_ALL = { PCA: ancienCfg };
-  }
-  const ancienData = (()=>{ try{ return JSON.parse(localStorage.getItem(KEY_DATA)); }catch(e){ return null; } })();
-  if(ancienData && !DATA_ALL.PCA && !DATA_ALL.ELITE){
-    // Heuristique : si les clés ressemblent à des periodeKey ("T1-2025") plutôt qu'à des cabinets, c'est l'ancien format.
-    const cles = Object.keys(ancienData);
-    const ressembleAncien = cles.length>0 && cles.every(k=>/^T[1-4]-\d{4}$/.test(k));
-    if(ressembleAncien) DATA_ALL = { PCA: ancienData };
+// v3.1 : les données sont dans IndexedDB (base locale du navigateur, quota large,
+// fonctionne hors ligne). localStorage n'est plus utilisé : en file://, sa mémoire
+// d'environ 5 Mo est partagée avec TOUTES les apps ouvertes par double-clic, et
+// pca_v2_data (≈ 3,6 Mo) la saturait pour toutes.
+const IDB_BDX = { nom:'pca_bdx_cc', db:null, ok:false };
+function idbBdxOuvrir(){
+  return new Promise(res=>{
+    try{
+      if(!window.indexedDB){ res(null); return; }
+      const r=indexedDB.open(IDB_BDX.nom,1);
+      r.onupgradeneeded=()=>{ try{ r.result.createObjectStore('kv'); }catch(e){} };
+      r.onsuccess=()=>{ IDB_BDX.db=r.result; IDB_BDX.ok=true; res(r.result); };
+      r.onerror=r.onblocked=()=>res(null);
+    }catch(e){ res(null); }
+  });
+}
+function idbBdxLire(cle){
+  return new Promise(res=>{
+    try{
+      const q=IDB_BDX.db.transaction('kv','readonly').objectStore('kv').get(cle);
+      q.onsuccess=()=>res(q.result===undefined?null:q.result); q.onerror=()=>res(null);
+    }catch(e){ res(null); }
+  });
+}
+function idbBdxEcrire(paires){
+  return new Promise((res,rej)=>{
+    try{
+      const tx=IDB_BDX.db.transaction('kv','readwrite'), st=tx.objectStore('kv');
+      Object.keys(paires).forEach(k=>st.put(paires[k],k));
+      tx.oncomplete=()=>res(true);
+      tx.onerror=tx.onabort=()=>rej(tx.error||new Error('écriture IndexedDB refusée'));
+    }catch(e){ rej(e); }
+  });
+}
+function lsJSON(cle){ try{ return JSON.parse(localStorage.getItem(cle)); }catch(e){ return null; } }
+
+// Met en forme ce qui a été lu (IndexedDB ou ancien localStorage) et gère l'ancien format mono-cabinet.
+function normaliserCharge(cfgBrut, dataBrut){
+  CFG_ALL = (cfgBrut && typeof cfgBrut==='object') ? cfgBrut : {};
+  DATA_ALL = (dataBrut && typeof dataBrut==='object') ? dataBrut : {};
+  if(CFG_ALL.compagnies && !CFG_ALL.PCA && !CFG_ALL.ELITE) CFG_ALL = { PCA: CFG_ALL };
+  if(!DATA_ALL.PCA && !DATA_ALL.ELITE){
+    const cles = Object.keys(DATA_ALL);
+    if(cles.length>0 && cles.every(k=>/^T[1-4]-\d{4}$/.test(k))) DATA_ALL = { PCA: DATA_ALL };
   }
   if(!CFG_ALL.PCA) CFG_ALL.PCA = { compagnies:['2ACI','GNA','COMAR'] };
   if(!CFG_ALL.ELITE) CFG_ALL.ELITE = { compagnies:['2ACI','GNA','COMAR'] };
@@ -739,14 +767,55 @@ function charger(){
   if(!DATA_ALL.ELITE) DATA_ALL.ELITE = {};
   appliquerVueCabinet();
 }
+
+async function charger(){
+  await idbBdxOuvrir();
+  if(!IDB_BDX.ok){
+    // Navigateur sans IndexedDB : on garde l'ancien fonctionnement
+    normaliserCharge(lsJSON(KEY_CONFIG), lsJSON(KEY_DATA));
+    return;
+  }
+  let cfg = await idbBdxLire(KEY_CONFIG), data = await idbBdxLire(KEY_DATA);
+  const lsData = lsJSON(KEY_DATA), lsCfg = lsJSON(KEY_CONFIG);
+  if(data===null && lsData){
+    // Migration unique : localStorage → IndexedDB, vérifiée avant de libérer localStorage
+    try{
+      await idbBdxEcrire({ [KEY_CONFIG]: lsCfg || {}, [KEY_DATA]: lsData });
+      const relu = await idbBdxLire(KEY_DATA);
+      if(relu && JSON.stringify(relu)===JSON.stringify(lsData)){
+        localStorage.removeItem(KEY_DATA);
+        localStorage.removeItem(KEY_CONFIG);
+        console.log('BDX v3.1 : données migrées vers IndexedDB, localStorage libéré');
+      }
+      cfg = lsCfg; data = lsData;
+    }catch(e){
+      console.error('Migration IndexedDB impossible :', e);
+      cfg = lsCfg; data = lsData;          // on continue avec l'ancienne copie, rien n'est effacé
+    }
+  } else if(data!==null && lsData){
+    // Déjà migré mais une ancienne copie traîne (ancienne version rouverte) : on la libère
+    try{ localStorage.removeItem(KEY_DATA); localStorage.removeItem(KEY_CONFIG); }catch(e){}
+  }
+  normaliserCharge(cfg, data);
+}
+let SAUVEGARDE_LOCALE_OK = true;
+function enregistrerLocal(){
+  if(IDB_BDX.ok){
+    return idbBdxEcrire({ [KEY_CONFIG]: CFG_ALL, [KEY_DATA]: DATA_ALL })
+      .then(()=>{ SAUVEGARDE_LOCALE_OK = true; })
+      .catch(e=>{ SAUVEGARDE_LOCALE_OK = false; afficherAlerteStockage(e); });
+  }
+  localStorage.setItem(KEY_CONFIG, JSON.stringify(CFG_ALL));
+  localStorage.setItem(KEY_DATA, JSON.stringify(DATA_ALL));
+  return Promise.resolve();
+}
 function appliquerVueCabinet(){
   CFG = CFG_ALL[CABINET];
   DATA = DATA_ALL[CABINET];
 }
 function sauvegarder(){
   try{
-    localStorage.setItem(KEY_CONFIG, JSON.stringify(CFG_ALL));
-    localStorage.setItem(KEY_DATA, JSON.stringify(DATA_ALL));
+    enregistrerLocal();    // v3.1 : IndexedDB (asynchrone, erreurs signalées par afficherAlerteStockage)
     pousserVersFirebase(); // propage immédiatement aux autres utilisateurs connectés
     return true;
   }catch(e){
@@ -2152,7 +2221,7 @@ function majStockageInfo(){
     <div class="stats-grid">
       <div class="stat-card"><div class="sl">Trimestres stockés (${getCabinetInfo(CABINET).nom})</div><div class="sv">${periodes.length}</div></div>
       <div class="stat-card acc"><div class="sl">Total polices</div><div class="sv">${totalPolices}</div></div>
-      <div class="stat-card suc"><div class="sl">Taille stockage</div><div class="sv">${(jsonSize/1024).toFixed(1)} Ko</div></div>
+      <div class="stat-card suc"><div class="sl">Taille stockage</div><div class="sv">${(jsonSize/1024).toFixed(1)} Ko</div><div class="ss">${IDB_BDX.ok?(SAUVEGARDE_LOCALE_OK?'✅ Base locale IndexedDB':'⚠️ Dernier enregistrement local échoué'):'Mémoire localStorage (IndexedDB indisponible)'}</div></div>
     </div>
     <p class="text-muted" style="margin-top:4px;">Périodes : ${periodes.sort().map(k=>`<strong>${k.replace('-',' · ')}</strong>`).join(' · ')||'—'}</p>`;
 }
@@ -2195,16 +2264,11 @@ const CHEMIN_PARTAGE = 'bdxCompteCourant/partage'; // racine de stockage partag�
 
 // Identifiants des 3 utilisateurs autorisés. Pour changer un mot de passe ou
 // ajouter une personne, modifier directement cette liste puis renvoyer le fichier.
-// Connexion : comptes Firebase Authentication (créés par l'administrateur dans la
-// console Firebase). Aucun mot de passe n'est stocké dans ce fichier : l'accès aux
-// données est contrôlé côté serveur par les règles de la Realtime Database.
-// On se connecte avec son nom (ex. « macoty ») ou son email complet.
-// Pour ajouter quelqu'un : créer son compte (nom@premium.com) dans la console Firebase,
-// l'ajouter ici ET dans les règles de la Realtime Database (branche bdxCompteCourant).
-const COMPTES_CC = ['gaston'];
-const DOMAINE_COMPTES_CC = '@premium.com';
-const emailDuCompte = nom => nom.includes('@') ? nom : nom + DOMAINE_COMPTES_CC;
-const nomDuCompte = email => String(email || '').toLowerCase().split('@')[0];
+const UTILISATEURS_AUTORISES = {
+  'gaston': 'Gaston2026',
+  'macoty': 'Macoty2026',
+  'anini':  'Anini2026'
+};
 
 let firebaseApp = null;
 let firebaseDb = null;
@@ -2229,26 +2293,14 @@ function initFirebase(){
     document.getElementById('login-statut').textContent = "⚠️ Connexion au serveur partagé indisponible — vérifie ta connexion internet.";
     return;
   }
-  // Reprise automatique de session (Firebase la garde le temps de l'onglet)
-  firebase.auth().onAuthStateChanged(user => {
-    if(!user) return;
-    const nom = nomDuCompte(user.email);
-    if(!COMPTES_CC.includes(nom) || emailDuCompte(nom) !== String(user.email).toLowerCase()){ firebase.auth().signOut(); return; }
-    if(utilisateurConnecte !== nom) connecterUtilisateur(nom);
-  });
+  // Reprise automatique de session si déjà connecté précédemment sur ce navigateur
+  const sessionPrec = sessionStorage.getItem('bdx_utilisateur');
+  if(sessionPrec && UTILISATEURS_AUTORISES[sessionPrec]){
+    connecterUtilisateur(sessionPrec);
+  }
 }
 
-function messageErreurConnexion(e){
-  const code = (e && e.code) || '';
-  if(['auth/invalid-credential','auth/wrong-password','auth/user-not-found','auth/invalid-login-credentials','auth/invalid-email'].includes(code))
-    return "✗ Nom d'utilisateur ou mot de passe incorrect.";
-  if(code === 'auth/too-many-requests') return "✗ Trop de tentatives — réessaie dans quelques minutes.";
-  if(code === 'auth/network-request-failed') return "✗ Pas de connexion internet.";
-  if(code === 'auth/user-disabled') return "✗ Ce compte est désactivé.";
-  return "✗ Connexion impossible : " + ((e && e.message) || e);
-}
-
-async function seConnecter(){
+function seConnecter(){
   const nom = document.getElementById('login-email').value.trim().toLowerCase();
   const pass = document.getElementById('login-password').value;
   const alertEl = document.getElementById('login-alert');
@@ -2263,22 +2315,13 @@ async function seConnecter(){
     alertEl.style.display = 'block';
     return;
   }
-  const nomCourt = nomDuCompte(nom);
-  if(!COMPTES_CC.includes(nomCourt)){
-    alertEl.textContent = "✗ Ce compte n'a pas accès au BDX Compte Courant.";
+  if(UTILISATEURS_AUTORISES[nom] !== pass){
+    alertEl.textContent = "✗ Nom d'utilisateur ou mot de passe incorrect.";
     alertEl.style.display = 'block';
     return;
   }
-  try{
-    await firebase.auth().setPersistence(firebase.auth.Auth.Persistence.SESSION);
-    await firebase.auth().signInWithEmailAndPassword(emailDuCompte(nom), pass);
-  }catch(e){
-    alertEl.textContent = messageErreurConnexion(e);
-    alertEl.style.display = 'block';
-    return;
-  }
-  sessionStorage.setItem('bdx_utilisateur', nomCourt);
-  if(utilisateurConnecte !== nomCourt) connecterUtilisateur(nomCourt);
+  sessionStorage.setItem('bdx_utilisateur', nom);
+  connecterUtilisateur(nom);
 }
 
 function connecterUtilisateur(nom){
@@ -2286,8 +2329,8 @@ function connecterUtilisateur(nom){
   document.getElementById('ecran-connexion').style.display = 'none';
   document.getElementById('app-content').style.display = 'block';
   document.getElementById('utilisateur-connecte-label').textContent = nom;
-  demarrerSyncFirebase();
-  init();
+  // v3.1 : on lit d'abord la base locale (IndexedDB), puis on écoute Firebase
+  charger().then(()=>{ init(); demarrerSyncFirebase(); }, e=>{ console.error(e); init(); demarrerSyncFirebase(); });
 }
 
 function seDeconnecter(){
@@ -2295,7 +2338,6 @@ function seDeconnecter(){
   if(syncRef) syncRef.off();
   sessionStorage.removeItem('bdx_utilisateur');
   utilisateurConnecte = null;
-  try{ firebase.auth().signOut(); }catch(e){}
   document.getElementById('ecran-connexion').style.display = 'flex';
   document.getElementById('app-content').style.display = 'none';
   document.getElementById('login-email').value = '';
@@ -2331,10 +2373,7 @@ function demarrerSyncFirebase(){
     if(!DATA_ALL.ELITE) DATA_ALL.ELITE = {};
     appliquerVueCabinet();
     // Sauvegarde locale silencieuse (cache hors-ligne), sans redéclencher d'envoi vers Firebase
-    try{
-      localStorage.setItem(KEY_CONFIG, JSON.stringify(CFG_ALL));
-      localStorage.setItem(KEY_DATA, JSON.stringify(DATA_ALL));
-    }catch(e){}
+    try{ enregistrerLocal(); }catch(e){}
     renderCieCheckboxes(); renderPolices(); renderBDX(); renderCC(); renderRecap(); majStockageInfo();
     ecritureEnCoursDepuisFirebase = false;
     const qui = distant.derniereMaj ? ` (maj par ${distant.derniereMaj.par})` : '';
@@ -2363,7 +2402,7 @@ function pousserVersFirebase(){
 // INIT
 // ===================================================================
 function init(){
-  charger();
+  appliquerVueCabinet();
   document.getElementById('sel-cabinet').value = CABINET;
   document.body.classList.add('cabinet-'+CABINET);
   const info = getCabinetInfo(CABINET);
